@@ -374,7 +374,42 @@ class CastService extends GetxController {
     }
   }
 
+  Future<void> _castQueue = Future.value();
+
+  /// Public entry point. Calls are queued: starting a new cast while another
+  /// one is in progress would restart the proxy under the TV's feet.
   Future<bool> castMedia({
+    required String videoUrl,
+    Map<String, String>? headers,
+    String? subtitleUrl,
+    String? subtitleLabel,
+    String? title,
+    Duration? startPosition,
+    required CastDevice device,
+    bool transcode = false,
+    String transcodeQuality = CastTranscoder.qualityFast,
+  }) {
+    final completer = Completer<bool>();
+    _castQueue = _castQueue.then((_) async {
+      final ok = await _castMediaInternal(
+        videoUrl: videoUrl,
+        headers: headers,
+        subtitleUrl: subtitleUrl,
+        subtitleLabel: subtitleLabel,
+        title: title,
+        startPosition: startPosition,
+        device: device,
+        transcode: transcode,
+        transcodeQuality: transcodeQuality,
+      );
+      completer.complete(ok);
+    }).catchError((_) {
+      if (!completer.isCompleted) completer.complete(false);
+    });
+    return completer.future;
+  }
+
+  Future<bool> _castMediaInternal({
     required String videoUrl,
     Map<String, String>? headers,
     String? subtitleUrl,
@@ -635,6 +670,29 @@ class CastService extends GetxController {
     }
   }
 
+  /// Runs a UPnP action with backoff. Renderers (e.g. Titan OS TVs) often drop
+  /// a SOAP connection that is reused too soon, so a retry after a short pause
+  /// on a fresh connection succeeds.
+  Future<T> _withDlnaRetry<T>(
+    String label,
+    Future<T> Function() action, {
+    int attempts = 4,
+  }) async {
+    Object? lastError;
+    for (var i = 1; i <= attempts; i++) {
+      try {
+        return await action();
+      } catch (e) {
+        lastError = e;
+        Logger.w('dlna: $label attempt $i/$attempts failed: $e', 'CAST');
+        if (i < attempts) {
+          await Future.delayed(Duration(milliseconds: 600 * i));
+        }
+      }
+    }
+    throw lastError ?? Exception('dlna: $label failed');
+  }
+
   Future<void> _castDlna({
     required CastDevice device,
     required String mediaUrl,
@@ -645,71 +703,85 @@ class CastService extends GetxController {
     Duration? startPosition,
   }) async {
     final dev = device.dlnaDevice;
-    if (dev != null) {
-      Logger.i('dlna: SetAVTransportURI uri=${CastProxyServer.redactUrl(mediaUrl)} mime=$mediaMime', 'CAST');
-      // Best-effort stop so strict renderers (e.g. Titan OS 3) accept a new URI.
-      try {
-        await dev.stop();
-      } catch (e) {
-        Logger.d('dlna: stop before cast failed (ignored): $e', 'CAST');
-      }
+    if (dev == null) return;
 
-      final didlXml = _buildDlnaDidlMetadata(
+    Logger.i('dlna: SetAVTransportURI uri=${CastProxyServer.redactUrl(mediaUrl)} mime=$mediaMime', 'CAST');
+    // Best-effort stop so strict renderers (e.g. Titan OS 3) accept a new URI.
+    try {
+      await dev.stop();
+    } catch (e) {
+      Logger.d('dlna: stop before cast failed (ignored): $e', 'CAST');
+    }
+    await Future.delayed(const Duration(milliseconds: 500));
+
+    String buildEnvelope(String metadata) =>
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        '<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">\n'
+        '  <s:Body>\n'
+        '    <u:SetAVTransportURI xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">\n'
+        '      <InstanceID>0</InstanceID>\n'
+        '      <CurrentURI>${_xmlEscape(mediaUrl)}</CurrentURI>\n'
+        '      <CurrentURIMetaData>${_xmlEscape(metadata)}</CurrentURIMetaData>\n'
+        '    </u:SetAVTransportURI>\n'
+        '  </s:Body>\n'
+        '</s:Envelope>';
+
+    final fullDidl = _buildDlnaDidlMetadata(
+      mediaUrl: mediaUrl,
+      mediaMime: mediaMime,
+      subtitleUrl: subtitleUrl,
+      title: title,
+      isHls: isHls,
+    );
+
+    var setOk = false;
+    try {
+      await _withDlnaRetry('SetAVTransportURI(full)', () =>
+          dev.request('SetAVTransportURI', utf8.encode(buildEnvelope(fullDidl))));
+      setOk = true;
+    } catch (e) {
+      Logger.w('dlna: full DIDL gave up: $e - trying minimal DIDL', 'CAST');
+    }
+
+    if (!setOk) {
+      final minimalDidl = _buildDlnaDidlMetadata(
         mediaUrl: mediaUrl,
         mediaMime: mediaMime,
-        subtitleUrl: subtitleUrl,
+        subtitleUrl: null,
         title: title,
         isHls: isHls,
+        minimal: true,
       );
-
-      String buildEnvelope(String metadata) =>
-          '<?xml version="1.0" encoding="utf-8"?>\n'
-          '<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">\n'
-          '  <s:Body>\n'
-          '    <u:SetAVTransportURI xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">\n'
-          '      <InstanceID>0</InstanceID>\n'
-          '      <CurrentURI>${_xmlEscape(mediaUrl)}</CurrentURI>\n'
-          '      <CurrentURIMetaData>${_xmlEscape(metadata)}</CurrentURIMetaData>\n'
-          '    </u:SetAVTransportURI>\n'
-          '  </s:Body>\n'
-          '</s:Envelope>';
-
       try {
-        await dev.request('SetAVTransportURI', utf8.encode(buildEnvelope(didlXml)));
+        await _withDlnaRetry('SetAVTransportURI(minimal)', () =>
+            dev.request('SetAVTransportURI', utf8.encode(buildEnvelope(minimalDidl))));
+        setOk = true;
       } catch (e) {
-        Logger.w('dlna: SetAVTransportURI (full DIDL) failed: $e - retrying minimal DIDL', 'CAST');
-        // Retry with minimal standard DIDL-Lite (no sec: namespaces or extra subtitle <res>).
-        final minimalDidl = _buildDlnaDidlMetadata(
-          mediaUrl: mediaUrl,
-          mediaMime: mediaMime,
-          subtitleUrl: null,
-          title: title,
-          isHls: isHls,
-          minimal: true,
-        );
-        try {
-          await dev.request('SetAVTransportURI', utf8.encode(buildEnvelope(minimalDidl)));
-        } catch (e) {
-          Logger.w('dlna: minimal DIDL failed: $e - falling back to setUrl', 'CAST');
-          await dev.setUrl(
-            mediaUrl,
-            title: title,
-            type: isHls ? dlna_parser.VideoMime.hls : dlna_parser.VideoMime.mp4,
-          );
-        }
+        Logger.w('dlna: minimal DIDL gave up: $e - falling back to setUrl', 'CAST');
       }
-
-      await dev.play();
-
-      if (startPosition != null && startPosition > Duration.zero) {
-        final posStr = _formatDuration(startPosition);
-        try {
-          await dev.seek(posStr);
-        } catch (_) {}
-      }
-
-      _startDlnaPositionTracking(dev);
     }
+
+    if (!setOk) {
+      await dev.setUrl(
+        mediaUrl,
+        title: title,
+        type: isHls ? dlna_parser.VideoMime.hls : dlna_parser.VideoMime.mp4,
+      );
+    }
+
+    await Future.delayed(const Duration(milliseconds: 300));
+    await _withDlnaRetry('Play', () => dev.play());
+
+    if (startPosition != null && startPosition > Duration.zero) {
+      final posStr = _formatDuration(startPosition);
+      try {
+        await dev.seek(posStr);
+      } catch (e) {
+        Logger.w('dlna: initial seek failed (ignored): $e', 'CAST');
+      }
+    }
+
+    _startDlnaPositionTracking(dev);
   }
 
   String _buildDlnaDidlMetadata({
