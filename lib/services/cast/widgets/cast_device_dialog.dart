@@ -406,9 +406,9 @@ class _CastDevicePaneState extends State<CastDevicePane> {
         transcode: _transcode.value,
         transcodeQuality: _transcodeQuality.value,
       );
-      if (success) {
-        widget.controller.pause();
-      }
+      // Local playback is handed over to the TV by PlayerController
+      // (CastService.onCastStarted), so nothing else to do here.
+      if (!success) return;
     } finally {
       _connectingDeviceId.value = '';
     }

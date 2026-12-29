@@ -66,6 +66,25 @@ class CastService extends GetxController {
   Timer? _discoveryTimer;
   Timer? _discoveryStopTimer;
   bool _discoveryActive = false;
+  bool _finishedHandled = false;
+  bool _dlnaNearEnd = false;
+  bool lastTranscode = false;
+  String lastTranscodeQuality = CastTranscoder.qualityFast;
+
+  /// Hooks used by the player to keep local playback and the TV in sync.
+  void Function()? onCastStarted;
+  Future<void> Function()? onCastFinished;
+  void Function(Duration position)? onCastStopped;
+
+  bool get isCastingNow => isCasting.value && connectedDevice.value != null;
+
+  void _markFinished(String source) {
+    if (_finishedHandled) return;
+    _finishedHandled = true;
+    Logger.i('cast: playback finished ($source), advancing', 'CAST');
+    final cb = onCastFinished;
+    if (cb != null) unawaited(cb());
+  }
 
   /// Starts (or restarts) device discovery. The first scan runs immediately,
   /// then retries every few seconds for a while because some renderers (e.g.
@@ -366,6 +385,8 @@ class CastService extends GetxController {
     bool transcode = false,
     String transcodeQuality = CastTranscoder.qualityFast,
   }) async {
+    _finishedHandled = false;
+    _dlnaNearEnd = false;
     try {
       // The proxy is always started: it either proxies the original stream
       // or (in transcode mode) serves the file ffmpeg is writing.
@@ -447,6 +468,10 @@ class CastService extends GetxController {
       isCasting.value = true;
       isPlaying.value = true;
       castPosition.value = startPosition ?? Duration.zero;
+      lastTranscode = transcode;
+      lastTranscodeQuality = transcodeQuality;
+      Logger.i('cast: active on ${device.name}', 'CAST');
+      onCastStarted?.call();
 
       return true;
     } catch (e, st) {
@@ -492,6 +517,9 @@ class CastService extends GetxController {
           final stateStr = first['playerState'] as String?;
           if (stateStr != null) {
             isPlaying.value = stateStr == 'PLAYING' || stateStr == 'BUFFERING';
+          }
+          if (stateStr == 'IDLE' && first['idleReason'] == 'FINISHED') {
+            _markFinished('chromecast');
           }
           final currentSec = (first['currentTime'] as num?)?.toDouble();
           if (currentSec != null) {
@@ -750,6 +778,20 @@ class CastService extends GetxController {
       if (pos.TrackDurationInt > 0) {
         castDuration.value = Duration(seconds: pos.TrackDurationInt);
       }
+      // DLNA has no "finished" event: detect the end by position. Renderers
+      // often reset the position to 0 once the file ends, so a reset after
+      // reaching the end also counts as finished.
+      final dur = castDuration.value;
+      if (dur > Duration.zero) {
+        if (castPosition.value >= dur - const Duration(seconds: 5)) {
+          _dlnaNearEnd = true;
+        }
+        final resetAfterEnd = _dlnaNearEnd && pos.RelTimeInt <= 1;
+        if (castPosition.value >= dur - const Duration(seconds: 3) ||
+            resetAfterEnd) {
+          _markFinished('dlna');
+        }
+      }
     });
   }
 
@@ -875,6 +917,7 @@ class CastService extends GetxController {
   Future<void> stopCasting() async {
     final device = connectedDevice.value;
     Logger.i('stopCasting: protocol=${device?.protocol.name ?? '-'}', 'CAST');
+    final lastPosition = castPosition.value;
     if (device != null) {
       if (device.protocol == CastProtocol.chromecast && _castClient != null) {
         try {
@@ -908,6 +951,7 @@ class CastService extends GetxController {
     isCasting.value = false;
     castPosition.value = Duration.zero;
     castDuration.value = Duration.zero;
+    onCastStopped?.call(lastPosition);
   }
 
   Future<void> _cleanupChromecast() async {
