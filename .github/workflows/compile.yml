@@ -62,20 +62,49 @@ jobs:
           distribution: "temurin"
           java-version: "17"
 
-      - name: Create self-signed keystore (installable APKs)
+      - name: Cache CI keystore (stable signature across runs)
+        uses: actions/cache@v4
+        with:
+          path: ~/ci-keystore
+          key: anymex-ci-keystore-v1
+
+      - name: Setup signing keys
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
         run: |
-          keytool -genkeypair -v \
-            -keystore android/app/anymex.jks \
-            -alias anymex \
-            -keyalg RSA -keysize 2048 -validity 10000 \
-            -storepass anymex123 -keypass anymex123 \
-            -dname "CN=AnymeX CI, OU=CI, O=AnymeX, L=CI, C=IT"
+          mkdir -p ~/ci-keystore
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "Using release keystore from repository secrets"
+            echo "$KEYSTORE_BASE64" | base64 -d > android/app/anymex.jks
+            SPW="$KEYSTORE_PASSWORD"
+            ALIAS="$KEY_ALIAS"
+          elif [ -f ~/ci-keystore/anymex.jks ]; then
+            echo "Reusing cached CI keystore"
+            cp ~/ci-keystore/anymex.jks android/app/anymex.jks
+            SPW="anymex123"
+            ALIAS="anymex"
+          else
+            echo "Generating new self-signed CI keystore"
+            keytool -genkeypair -v \
+              -keystore android/app/anymex.jks \
+              -alias anymex \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass anymex123 -keypass anymex123 \
+              -dname "CN=AnymeX CI, OU=CI, O=AnymeX, L=CI, C=IT"
+            SPW="anymex123"
+            ALIAS="anymex"
+          fi
           cat > android/key.properties << EOF
-          storePassword=anymex123
-          keyPassword=anymex123
-          keyAlias=anymex
+          storePassword=$SPW
+          keyPassword=$SPW
+          keyAlias=$ALIAS
           storeFile=anymex.jks
           EOF
+          if [ -z "$KEYSTORE_BASE64" ] && [ ! -f ~/ci-keystore/anymex.jks ]; then
+            cp android/app/anymex.jks ~/ci-keystore/anymex.jks
+          fi
 
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
