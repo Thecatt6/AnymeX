@@ -1,5 +1,7 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
+import 'package:anymex/utils/logger.dart';
 import 'package:http/http.dart' as http;
 
 class CastProxyServer {
@@ -34,14 +36,24 @@ class CastProxyServer {
       _originalSubtitleUrl = subtitleUrl;
       _videoHeaders = headers;
       _subtitleLabel = subtitleLabel ?? 'English';
-      _mediaMime = guessVideoMime(originalUrl);
+      // Detect HLS by extension OR by looking at the stream itself: many
+      // providers serve playlists from URLs without a .m3u8 extension
+      // (e.g. /playlist/123?token=...). Treating those as MP4 is what made
+      // strict TVs reject them with "formato non compatibile".
+      _isHlsSource = _isHlsUrl(originalUrl) ||
+          await _probeIsHls(originalUrl, headers);
+      _mediaMime = _isHlsSource
+          ? 'application/vnd.apple.mpegurl'
+          : guessVideoMime(originalUrl);
+      Logger.i(
+          'startProxy: source=${redactUrl(originalUrl)} hls=$_isHlsSource mime=$_mediaMime',
+          'CAST');
 
       _server = await HttpServer.bind(InternetAddress.anyIPv4, 0);
       _serverPort = _server!.port;
       _serverHost = await _resolveLocalIp();
 
-      final isHls = _isHlsUrl(originalUrl);
-      if (isHls) {
+      if (_isHlsSource) {
         _currentProxyUrl = 'http://$_serverHost:$_serverPort/hls/master.m3u8';
       } else {
         _currentProxyUrl = 'http://$_serverHost:$_serverPort/video.mp4';
@@ -55,8 +67,56 @@ class CastProxyServer {
 
       _server!.listen(_handleRequest);
       return _currentProxyUrl;
-    } catch (_) {
+    } catch (e, st) {
+      Logger.e('startProxy failed', error: e, stackTrace: st, loggerName: 'CAST');
       return originalUrl;
+    }
+  }
+
+  static bool _isHlsSource = false;
+
+  /// True when the original source was detected as an HLS playlist.
+  static bool get isHlsSource => _isHlsSource;
+
+  /// Removes query strings (they often contain tokens) before logging.
+  static String redactUrl(String url) {
+    try {
+      final u = Uri.parse(url);
+      if (!u.hasScheme) return '<local>${u.path}';
+      return '${u.scheme}://${u.host}${u.path}';
+    } catch (_) {
+      return '<invalid url>';
+    }
+  }
+
+  /// Fetches the first bytes of [url] and checks for an HLS playlist
+  /// (`#EXTM3U` marker or an mpegurl Content-Type).
+  static Future<bool> _probeIsHls(String url, Map<String, String>? headers) async {
+    if (url.startsWith('/') || url.startsWith('file://')) return false;
+    final client = http.Client();
+    try {
+      final req = http.Request('GET', Uri.parse(url));
+      if (headers != null) req.headers.addAll(headers);
+      req.headers['range'] = 'bytes=0-511';
+      final resp = await client.send(req).timeout(const Duration(seconds: 8));
+      final contentType = (resp.headers['content-type'] ?? '').toLowerCase();
+      final buffer = <int>[];
+      await for (final chunk in resp.stream) {
+        buffer.addAll(chunk);
+        if (buffer.length >= 512) break;
+      }
+      final head = utf8.decode(buffer.take(512).toList(), allowMalformed: true);
+      final isHls = contentType.contains('mpegurl') ||
+          head.trimLeft().startsWith('#EXTM3U');
+      Logger.i(
+          'probe: status=${resp.statusCode} content-type=$contentType hls=$isHls',
+          'CAST');
+      return isHls;
+    } catch (e) {
+      Logger.w('probe failed (treating as non-HLS): $e', 'CAST');
+      return false;
+    } finally {
+      client.close();
     }
   }
 
@@ -155,6 +215,9 @@ class CastProxyServer {
     }
 
     final path = request.uri.path;
+    Logger.d(
+        'proxy ${request.method} $path range=${request.headers.value('range') ?? '-'}',
+        'CAST');
 
     try {
       if (path == '/video' || path == '/video.mp4') {

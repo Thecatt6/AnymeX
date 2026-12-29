@@ -7,6 +7,7 @@ import 'package:dlna_dart/xmlParser.dart' as dlna_parser;
 import 'package:get/get.dart';
 import 'package:http/http.dart' as http;
 import 'package:xml/xml.dart';
+import 'package:anymex/utils/logger.dart';
 import 'package:anymex/widgets/anymex_widgets/anymex_toast.dart';
 import 'cast_proxy_server.dart';
 import 'cast_v2_client.dart';
@@ -75,6 +76,7 @@ class CastService extends GetxController {
     discoveredDevices.clear();
     isSearching.value = true;
     _discoveryActive = true;
+    Logger.i('discovery: started (DLNA + Chromecast mDNS + SSDP/Roku)', 'CAST');
 
     await _runDiscoveryPass();
 
@@ -168,7 +170,9 @@ class CastService extends GetxController {
           _addDiscoveredDevice(device);
         }
       });
-    } catch (_) {}
+    } catch (e) {
+      Logger.w('discovery: DLNA failed: $e', 'CAST');
+    }
   }
 
   Future<void> _startChromecastDiscovery() async {
@@ -200,7 +204,9 @@ class CastService extends GetxController {
           }
         }
       });
-    } catch (_) {}
+    } catch (e) {
+      Logger.w('discovery: mDNS/Chromecast failed: $e', 'CAST');
+    }
   }
 
   String _extractMdnsName(String raw, String defaultName) {
@@ -278,7 +284,9 @@ class CastService extends GetxController {
       });
 
       await Future.delayed(const Duration(seconds: 3));
-    } catch (_) {}
+    } catch (e) {
+      Logger.w('discovery: SSDP/Roku failed: $e', 'CAST');
+    }
   }
 
   Future<void> _resolveRokuDevice(String host) async {
@@ -330,13 +338,18 @@ class CastService extends GetxController {
         );
         _addDiscoveredDevice(device);
       }
-    } catch (_) {}
+    } catch (e) {
+      Logger.d('discovery: UPnP description at $locationUrl failed: $e', 'CAST');
+    }
   }
 
   void _addDiscoveredDevice(CastDevice device) {
     final existingIndex = discoveredDevices.indexWhere((d) => d.host == device.host && d.protocol == device.protocol);
     if (existingIndex == -1) {
       discoveredDevices.add(device);
+      Logger.i(
+          'discovery: found ${device.protocol.name} "${device.name}" at ${device.host}:${device.port}',
+          'CAST');
     } else {
       discoveredDevices[existingIndex] = device;
     }
@@ -365,8 +378,19 @@ class CastService extends GetxController {
 
       String mediaUrl = proxyUrl ?? videoUrl;
       String? subUrl = CastProxyServer.currentSubtitleUrl ?? subtitleUrl;
-      String mediaMime = CastProxyServer.guessVideoMime(videoUrl);
-      final bool isHls = !transcode && videoUrl.contains('.m3u8');
+      // HLS is detected by the proxy from the stream content, not only by the
+      // URL extension (see CastProxyServer.startProxy).
+      final bool sourceIsHls = CastProxyServer.isHlsSource;
+      String mediaMime = sourceIsHls
+          ? 'application/vnd.apple.mpegurl'
+          : CastProxyServer.guessVideoMime(videoUrl);
+      final bool isHls = !transcode && sourceIsHls;
+      Logger.i(
+          'castMedia: device="${device.name}" protocol=${device.protocol.name} '
+          'host=${device.host}:${device.port} source=${CastProxyServer.redactUrl(videoUrl)} '
+          'hls=$sourceIsHls transcode=$transcode quality=$transcodeQuality mime=$mediaMime '
+          'proxy=${proxyUrl ?? '-'}',
+          'CAST');
       final mediaTitle = title ?? 'AnymeX Video';
 
       if (transcode) {
@@ -425,7 +449,9 @@ class CastService extends GetxController {
       castPosition.value = startPosition ?? Duration.zero;
 
       return true;
-    } catch (e) {
+    } catch (e, st) {
+      Logger.e('castMedia failed on ${device.protocol.name} ${device.host}',
+          error: e, stackTrace: st, loggerName: 'CAST');
       isCasting.value = false;
       connectedDevice.value = null;
       castError.value ??= 'Impossibile avviare il cast sulla TV';
@@ -449,6 +475,7 @@ class CastService extends GetxController {
 
     final client = await CastV2Client.connect(device.host, device.port);
     _castClient = client;
+    Logger.i('chromecast: connected to ${device.host}:${device.port}', 'CAST');
 
     _castStateSubscription = client.stateStream.listen((connected) {
       if (!connected) {
@@ -492,6 +519,7 @@ class CastService extends GetxController {
     // Sending LOAD too early makes most receivers drop it silently
     // ("connected but nothing happens on TV").
     final launched = await client.waitForApp('CC1AD845');
+    Logger.i('chromecast: receiver app launched=$launched', 'CAST');
     if (!launched) {
       // Give slow receivers one last chance before giving up.
       await Future.delayed(const Duration(milliseconds: 800));
@@ -533,11 +561,13 @@ class CastService extends GetxController {
         };
 
     var loaded = await _sendLoadAndWaitForAck(client, buildLoadPayload());
+    Logger.i('chromecast: LOAD attempt 1 acked=$loaded contentType=${isHls ? 'application/x-mpegURL' : mediaMime}', 'CAST');
     if (!loaded) {
       // Single retry: some receivers race between the virtual connection and
       // the first LOAD message.
       await Future.delayed(const Duration(milliseconds: 600));
       loaded = await _sendLoadAndWaitForAck(client, buildLoadPayload());
+      Logger.i('chromecast: LOAD attempt 2 acked=$loaded', 'CAST');
     }
 
     if (!loaded) {
@@ -556,6 +586,10 @@ class CastService extends GetxController {
     late final StreamSubscription sub;
     sub = client.messageStream.listen((msg) {
       final type = msg['type'] as String?;
+      if (type != null && type != 'MEDIA_STATUS') {
+        final raw = msg.toString();
+        Logger.i('chromecast msg: $type ${raw.length > 300 ? raw.substring(0, 300) : raw}', 'CAST');
+      }
       if (type == 'LOAD_FAILED' || type == 'INVALID_REQUEST') {
         if (!ack.isCompleted) ack.complete(false);
       } else if (type == 'MEDIA_STATUS') {
@@ -584,10 +618,13 @@ class CastService extends GetxController {
   }) async {
     final dev = device.dlnaDevice;
     if (dev != null) {
+      Logger.i('dlna: SetAVTransportURI uri=${CastProxyServer.redactUrl(mediaUrl)} mime=$mediaMime', 'CAST');
       // Best-effort stop so strict renderers (e.g. Titan OS 3) accept a new URI.
       try {
         await dev.stop();
-      } catch (_) {}
+      } catch (e) {
+        Logger.d('dlna: stop before cast failed (ignored): $e', 'CAST');
+      }
 
       final didlXml = _buildDlnaDidlMetadata(
         mediaUrl: mediaUrl,
@@ -611,7 +648,8 @@ class CastService extends GetxController {
 
       try {
         await dev.request('SetAVTransportURI', utf8.encode(buildEnvelope(didlXml)));
-      } catch (_) {
+      } catch (e) {
+        Logger.w('dlna: SetAVTransportURI (full DIDL) failed: $e - retrying minimal DIDL', 'CAST');
         // Retry with minimal standard DIDL-Lite (no sec: namespaces or extra subtitle <res>).
         final minimalDidl = _buildDlnaDidlMetadata(
           mediaUrl: mediaUrl,
@@ -623,7 +661,8 @@ class CastService extends GetxController {
         );
         try {
           await dev.request('SetAVTransportURI', utf8.encode(buildEnvelope(minimalDidl)));
-        } catch (_) {
+        } catch (e) {
+          Logger.w('dlna: minimal DIDL failed: $e - falling back to setUrl', 'CAST');
           await dev.setUrl(
             mediaUrl,
             title: title,
@@ -835,6 +874,7 @@ class CastService extends GetxController {
 
   Future<void> stopCasting() async {
     final device = connectedDevice.value;
+    Logger.i('stopCasting: protocol=${device?.protocol.name ?? '-'}', 'CAST');
     if (device != null) {
       if (device.protocol == CastProtocol.chromecast && _castClient != null) {
         try {

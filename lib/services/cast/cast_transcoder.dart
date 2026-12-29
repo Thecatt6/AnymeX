@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:ffmpeg_kit_flutter_new_https_gpl/ffmpeg_kit.dart';
+import 'package:anymex/utils/logger.dart';
 import 'package:path_provider/path_provider.dart';
 
 import 'cast_proxy_server.dart';
@@ -71,25 +72,46 @@ class CastTranscoder {
         outputPath,
       ];
 
+      Logger.i(
+          'transcode: start source=${CastProxyServer.redactUrl(sourceUrl)} quality=$quality '
+          'headers=${headers?.keys.join(',') ?? '-'} out=$outputPath',
+          'CAST');
       isTranscoding = true;
       CastProxyServer.transcodedFilePath = outputPath;
       CastProxyServer.transcodedDone = false;
 
       // Run ffmpeg in the background and only update completion state.
       _sessionActive = true;
-      await FFmpegKit.executeWithArgumentsAsync(args, (session) async {
+      // Parameter is dynamic on purpose: it keeps this compiling even if the
+      // session type/exports differ between ffmpeg_kit packages. Errors are
+      // logged below instead of breaking the build.
+      await FFmpegKit.executeWithArgumentsAsync(args, (dynamic session) async {
         _sessionActive = false;
         isTranscoding = false;
         CastProxyServer.transcodedDone = true;
         try {
           final rc = await session.getReturnCode();
-          if (rc == null || !rc.isValueSuccess()) {
+          final ok = rc != null && rc.isValueSuccess() == true;
+          Logger.i('transcode: finished rc=${rc?.getValue()} success=$ok', 'CAST');
+          try {
+            final logs = await session.getLogs();
+            final list = List<dynamic>.from(logs as List);
+            final tail = list.length > 60 ? list.sublist(list.length - 60) : list;
+            for (final l in tail) {
+              Logger.d('ffmpeg: ${l.getMessage()}', 'CAST');
+            }
+          } catch (e) {
+            Logger.w('transcode: could not read ffmpeg logs: $e', 'CAST');
+          }
+          if (!ok) {
             // Failure: drop the partial file so the proxy stops streaming.
             try {
               if (await outputFile.exists()) await outputFile.delete();
             } catch (_) {}
           }
-        } catch (_) {}
+        } catch (e, st) {
+          Logger.e('transcode: completion handler error', error: e, stackTrace: st, loggerName: 'CAST');
+        }
       });
 
       // Wait until ffmpeg produced the first bytes (or failed to start).
@@ -101,9 +123,11 @@ class CastTranscoder {
         await Future.delayed(const Duration(milliseconds: 200));
       }
 
+      Logger.w('transcode: no output after 15s, giving up', 'CAST');
       await stopTranscode();
       return null;
-    } catch (_) {
+    } catch (e, st) {
+      Logger.e('transcode: could not start', error: e, stackTrace: st, loggerName: 'CAST');
       await stopTranscode();
       return null;
     }
