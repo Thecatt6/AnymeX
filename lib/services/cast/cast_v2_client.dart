@@ -26,6 +26,9 @@ class CastV2Client {
   final SecureSocket _socket;
   final String sessionId;
   String? _transportId;
+  String? currentAppId;
+  Completer<bool>? _appReadyCompleter;
+  String? _waitingAppId;
   int _requestId = 1;
 
   final _messageController = StreamController<Map<String, dynamic>>.broadcast();
@@ -99,6 +102,14 @@ class CastV2Client {
       if (applications != null && applications.isNotEmpty) {
         final app = applications.first as Map<String, dynamic>;
         final newTransportId = app['transportId'] as String?;
+        final appId = app['appId'] as String?;
+        if (appId != null) {
+          currentAppId = appId;
+          final waiter = _appReadyCompleter;
+          if (waiter != null && !waiter.isCompleted && appId == _waitingAppId) {
+            waiter.complete(true);
+          }
+        }
         if (newTransportId != null && newTransportId != _transportId) {
           _transportId = newTransportId;
           sendMessage(
@@ -112,6 +123,25 @@ class CastV2Client {
 
     if (!_messageController.isClosed) {
       _messageController.add(msg.payload);
+    }
+  }
+
+  String? get transportId => _transportId;
+
+  /// Waits until the receiver reports the given app as running.
+  /// Returns false on timeout.
+  Future<bool> waitForApp(String appId, {Duration timeout = const Duration(seconds: 8)}) async {
+    if (currentAppId == appId) return true;
+    _waitingAppId = appId;
+    final waiter = Completer<bool>();
+    _appReadyCompleter = waiter;
+    try {
+      return await waiter.future.timeout(timeout, onTimeout: () => false);
+    } finally {
+      if (identical(_appReadyCompleter, waiter)) {
+        _appReadyCompleter = null;
+        _waitingAppId = null;
+      }
     }
   }
 

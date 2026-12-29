@@ -7,6 +7,7 @@ import 'package:dlna_dart/xmlParser.dart' as dlna_parser;
 import 'package:get/get.dart';
 import 'package:http/http.dart' as http;
 import 'package:xml/xml.dart';
+import 'package:anymex/widgets/anymex_widgets/anymex_toast.dart';
 import 'cast_proxy_server.dart';
 import 'cast_v2_client.dart';
 
@@ -47,6 +48,7 @@ class CastService extends GetxController {
   final RxBool isPlaying = true.obs;
   final Rx<Duration> castPosition = Duration.zero.obs;
   final Rx<Duration> castDuration = Duration.zero.obs;
+  final RxnString castError = RxnString();
 
   dlna_pkg.DLNAManager? _dlnaManager;
   dlna_pkg.DLNADevice? _activeDlnaDevice;
@@ -184,6 +186,9 @@ class CastService extends GetxController {
         'M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: "ssdp:discover"\r\nMX: 3\r\nST: roku:ecp\r\n\r\n',
         'M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: "ssdp:discover"\r\nMX: 3\r\nST: urn:roku-com:device:player:1-0\r\n\r\n',
         'M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: "ssdp:discover"\r\nMX: 3\r\nST: urn:schemas-upnp-org:device:MediaRenderer:1\r\n\r\n',
+        'M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: "ssdp:discover"\r\nMX: 3\r\nST: urn:schemas-upnp-org:service:AVTransport:1\r\n\r\n',
+        'M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: "ssdp:discover"\r\nMX: 3\r\nST: urn:dial-multiscreen-org:service:dial:1\r\n\r\n',
+        'M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: "ssdp:discover"\r\nMX: 3\r\nST: ssdp:all\r\n\r\n',
       ];
 
       for (final q in queries) {
@@ -296,16 +301,13 @@ class CastService extends GetxController {
       final subUrl = CastProxyServer.currentSubtitleUrl ?? subtitleUrl;
       final isHls = videoUrl.contains('.m3u8');
       final mediaTitle = title ?? 'AnymeX Video';
-
-      connectedDevice.value = device;
-      isCasting.value = true;
-      isPlaying.value = true;
-      castPosition.value = startPosition ?? Duration.zero;
+      final mediaMime = CastProxyServer.guessVideoMime(videoUrl);
 
       if (device.protocol == CastProtocol.chromecast) {
         await _castChromecast(
           device: device,
           mediaUrl: mediaUrl,
+          mediaMime: mediaMime,
           subtitleUrl: subUrl,
           subtitleLabel: subtitleLabel,
           title: mediaTitle,
@@ -316,6 +318,7 @@ class CastService extends GetxController {
         await _castDlna(
           device: device,
           mediaUrl: mediaUrl,
+          mediaMime: mediaMime,
           subtitleUrl: subUrl,
           title: mediaTitle,
           isHls: isHls,
@@ -329,10 +332,18 @@ class CastService extends GetxController {
         );
       }
 
+      connectedDevice.value = device;
+      isCasting.value = true;
+      isPlaying.value = true;
+      castPosition.value = startPosition ?? Duration.zero;
+
       return true;
-    } catch (_) {
+    } catch (e) {
       isCasting.value = false;
       connectedDevice.value = null;
+      castError.value ??= 'Impossibile avviare il cast sulla TV';
+      AnymeXToast.show(message: castError.value!, duration: const Duration(seconds: 4));
+      castError.value = null;
       return false;
     }
   }
@@ -340,6 +351,7 @@ class CastService extends GetxController {
   Future<void> _castChromecast({
     required CastDevice device,
     required String mediaUrl,
+    required String mediaMime,
     String? subtitleUrl,
     String? subtitleLabel,
     required String title,
@@ -389,7 +401,14 @@ class CastService extends GetxController {
       },
     );
 
-    await Future.delayed(const Duration(milliseconds: 1200));
+    // Wait until the TV actually confirms the receiver app is running.
+    // Sending LOAD too early makes most receivers drop it silently
+    // ("connected but nothing happens on TV").
+    final launched = await client.waitForApp('CC1AD845');
+    if (!launched) {
+      // Give slow receivers one last chance before giving up.
+      await Future.delayed(const Duration(milliseconds: 800));
+    }
 
     final tracks = <Map<String, dynamic>>[];
     final activeTrackIds = <int>[];
@@ -408,32 +427,69 @@ class CastService extends GetxController {
 
     final startSeconds = (startPosition?.inMilliseconds ?? 0) / 1000.0;
 
-    client.sendMessage(
-      namespace: CastV2Client.kNamespaceMedia,
-      payload: {
-        'type': 'LOAD',
-        'autoPlay': true,
-        'currentTime': startSeconds,
-        'media': {
-          'contentId': mediaUrl,
-          'contentType': isHls ? 'application/x-mpegURL' : 'video/mp4',
-          'streamType': 'BUFFERED',
-          'metadata': {
-            'type': 0,
-            'metadataType': 0,
-            'title': title,
+    Map<String, dynamic> buildLoadPayload() => {
+          'type': 'LOAD',
+          'autoPlay': true,
+          'currentTime': startSeconds,
+          'media': {
+            'contentId': mediaUrl,
+            'contentType': isHls ? 'application/x-mpegURL' : mediaMime,
+            'streamType': 'BUFFERED',
+            'metadata': {
+              'type': 0,
+              'metadataType': 0,
+              'title': title,
+            },
+            if (tracks.isNotEmpty) 'tracks': tracks,
           },
-          if (tracks.isNotEmpty) 'tracks': tracks,
-        },
-        if (activeTrackIds.isNotEmpty) 'activeTrackIds': activeTrackIds,
-        'requestId': 2,
-      },
-    );
+          if (activeTrackIds.isNotEmpty) 'activeTrackIds': activeTrackIds,
+        };
+
+    var loaded = await _sendLoadAndWaitForAck(client, buildLoadPayload());
+    if (!loaded) {
+      // Single retry: some receivers race between the virtual connection and
+      // the first LOAD message.
+      await Future.delayed(const Duration(milliseconds: 600));
+      loaded = await _sendLoadAndWaitForAck(client, buildLoadPayload());
+    }
+
+    if (!loaded) {
+      castError.value = launched
+          ? 'La TV ha rifiutato il video: formato non supportato o URL non raggiungibile dalla TV.'
+          : 'La TV non ha avviato il ricevitore Cast. Prova la modalità DLNA.';
+      throw Exception(castError.value);
+    }
+  }
+
+  Future<bool> _sendLoadAndWaitForAck(
+    CastV2Client client,
+    Map<String, dynamic> payload,
+  ) async {
+    final ack = Completer<bool>();
+    late final StreamSubscription sub;
+    sub = client.messageStream.listen((msg) {
+      final type = msg['type'] as String?;
+      if (type == 'LOAD_FAILED' || type == 'INVALID_REQUEST') {
+        if (!ack.isCompleted) ack.complete(false);
+      } else if (type == 'MEDIA_STATUS') {
+        final statuses = msg['status'] as List<dynamic>?;
+        if (statuses != null && statuses.isNotEmpty && !ack.isCompleted) {
+          ack.complete(true);
+        }
+      }
+    });
+    try {
+      client.sendMessage(namespace: CastV2Client.kNamespaceMedia, payload: payload);
+      return await ack.future.timeout(const Duration(seconds: 12), onTimeout: () => false);
+    } finally {
+      sub.cancel();
+    }
   }
 
   Future<void> _castDlna({
     required CastDevice device,
     required String mediaUrl,
+    required String mediaMime,
     String? subtitleUrl,
     required String title,
     required bool isHls,
@@ -441,33 +497,52 @@ class CastService extends GetxController {
   }) async {
     final dev = device.dlnaDevice;
     if (dev != null) {
+      // Best-effort stop so strict renderers (e.g. Titan OS 3) accept a new URI.
+      try {
+        await dev.stop();
+      } catch (_) {}
+
       final didlXml = _buildDlnaDidlMetadata(
         mediaUrl: mediaUrl,
+        mediaMime: mediaMime,
         subtitleUrl: subtitleUrl,
         title: title,
         isHls: isHls,
       );
 
-      final envelope =
+      String buildEnvelope(String metadata) =>
           '<?xml version="1.0" encoding="utf-8"?>\n'
           '<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">\n'
           '  <s:Body>\n'
           '    <u:SetAVTransportURI xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">\n'
           '      <InstanceID>0</InstanceID>\n'
           '      <CurrentURI>${_xmlEscape(mediaUrl)}</CurrentURI>\n'
-          '      <CurrentURIMetaData>${_xmlEscape(didlXml)}</CurrentURIMetaData>\n'
+          '      <CurrentURIMetaData>${_xmlEscape(metadata)}</CurrentURIMetaData>\n'
           '    </u:SetAVTransportURI>\n'
           '  </s:Body>\n'
           '</s:Envelope>';
 
       try {
-        await dev.request('SetAVTransportURI', utf8.encode(envelope));
+        await dev.request('SetAVTransportURI', utf8.encode(buildEnvelope(didlXml)));
       } catch (_) {
-        await dev.setUrl(
-          mediaUrl,
+        // Retry with minimal standard DIDL-Lite (no sec: namespaces or extra subtitle <res>).
+        final minimalDidl = _buildDlnaDidlMetadata(
+          mediaUrl: mediaUrl,
+          mediaMime: mediaMime,
+          subtitleUrl: null,
           title: title,
-          type: isHls ? dlna_parser.VideoMime.hls : dlna_parser.VideoMime.mp4,
+          isHls: isHls,
+          minimal: true,
         );
+        try {
+          await dev.request('SetAVTransportURI', utf8.encode(buildEnvelope(minimalDidl)));
+        } catch (_) {
+          await dev.setUrl(
+            mediaUrl,
+            title: title,
+            type: isHls ? dlna_parser.VideoMime.hls : dlna_parser.VideoMime.mp4,
+          );
+        }
       }
 
       await dev.play();
@@ -485,11 +560,28 @@ class CastService extends GetxController {
 
   String _buildDlnaDidlMetadata({
     required String mediaUrl,
+    required String mediaMime,
     String? subtitleUrl,
     required String title,
     required bool isHls,
+    bool minimal = false,
   }) {
-    final protocolInfo = isHls ? 'http-get:*:application/vnd.apple.mpegurl:*' : 'http-get:*:video/mp4:*';
+    final protocolInfo = isHls
+        ? 'http-get:*:application/vnd.apple.mpegurl:DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01500000000000000000000000000000'
+        : 'http-get:*:$mediaMime:DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000';
+
+    if (minimal) {
+      return '<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" '
+          'xmlns:dc="http://purl.org/dc/elements/1.1/" '
+          'xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/" '
+          'xmlns:dlna="urn:schemas-dlna-org:metadata-1-0/">\n'
+          '  <item id="1" parentID="0" restricted="1">\n'
+          '    <dc:title>${_xmlEscape(title)}</dc:title>\n'
+          '    <upnp:class>object.item.videoItem</upnp:class>\n'
+          '    <res protocolInfo="$protocolInfo">${_xmlEscape(mediaUrl)}</res>\n'
+          '  </item>\n'
+          '</DIDL-Lite>';
+    }
 
     final subTag = (subtitleUrl != null && subtitleUrl.isNotEmpty)
         ? '<res protocolInfo="http-get:*:text/vtt:*">${_xmlEscape(subtitleUrl)}</res>\n'

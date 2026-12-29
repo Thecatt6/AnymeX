@@ -12,6 +12,7 @@ class CastProxyServer {
   static String? _subtitleLabel;
   static int _serverPort = 0;
   static String _serverHost = '127.0.0.1';
+  static String? _mediaMime;
 
   static Future<String?> startProxy({
     required String originalUrl,
@@ -25,6 +26,7 @@ class CastProxyServer {
       _originalSubtitleUrl = subtitleUrl;
       _videoHeaders = headers;
       _subtitleLabel = subtitleLabel ?? 'English';
+      _mediaMime = guessVideoMime(originalUrl);
 
       _server = await HttpServer.bind(InternetAddress.anyIPv4, 0);
       _serverPort = _server!.port;
@@ -34,7 +36,7 @@ class CastProxyServer {
       if (isHls) {
         _currentProxyUrl = 'http://$_serverHost:$_serverPort/hls/master.m3u8';
       } else {
-        _currentProxyUrl = 'http://$_serverHost:$_serverPort/video';
+        _currentProxyUrl = 'http://$_serverHost:$_serverPort/video.mp4';
       }
 
       if (subtitleUrl != null && subtitleUrl.isNotEmpty) {
@@ -56,6 +58,27 @@ class CastProxyServer {
   static bool _isHlsUrl(String url) {
     final clean = url.split('?').first.toLowerCase();
     return clean.endsWith('.m3u8') || url.contains('.m3u8');
+  }
+
+  /// Guesses the video MIME type from the URL/file extension. Sending the
+  /// correct Content-Type (instead of a hardcoded video/mp4) is required for
+  /// strict DLNA renderers such as Titan OS 3 TVs, otherwise they reject the
+  /// stream with a "format not compatible" error.
+  static String guessVideoMime(String url) {
+    final clean = url.split('?').first.toLowerCase();
+    if (clean.endsWith('.m3u8') || url.contains('.m3u8')) {
+      return 'application/vnd.apple.mpegurl';
+    }
+    if (clean.endsWith('.mkv')) return 'video/x-matroska';
+    if (clean.endsWith('.webm')) return 'video/webm';
+    if (clean.endsWith('.avi')) return 'video/x-msvideo';
+    if (clean.endsWith('.mov')) return 'video/quicktime';
+    if (clean.endsWith('.m4v')) return 'video/x-m4v';
+    if (clean.endsWith('.ts') || clean.endsWith('.m2ts') || clean.endsWith('.mts')) {
+      return 'video/mp2t';
+    }
+    if (clean.endsWith('.3gp')) return 'video/3gpp';
+    return 'video/mp4';
   }
 
   static Future<String> _resolveLocalIp() async {
@@ -98,6 +121,21 @@ class CastProxyServer {
     response.headers.set('Access-Control-Expose-Headers', '*');
   }
 
+  static void _applyDlnaHeaders(HttpResponse response, {bool isHls = false}) {
+    response.headers.set('transferMode.dlna.org', 'Streaming');
+    if (isHls) {
+      response.headers.set(
+        'contentFeatures.dlna.org',
+        'DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01500000000000000000000000000000',
+      );
+    } else {
+      response.headers.set(
+        'contentFeatures.dlna.org',
+        'DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000',
+      );
+    }
+  }
+
   static Future<void> _handleRequest(HttpRequest request) async {
     _applyCorsHeaders(request.response);
 
@@ -110,7 +148,7 @@ class CastProxyServer {
     final path = request.uri.path;
 
     try {
-      if (path == '/video') {
+      if (path == '/video' || path == '/video.mp4') {
         await _serveVideo(request);
       } else if (path == '/hls/master.m3u8') {
         await _serveHlsMaster(request);
@@ -165,9 +203,11 @@ class CastProxyServer {
 
     final totalLength = await file.length();
     final rangeHeader = request.headers.value('range');
+    final isHead = request.method == 'HEAD';
 
+    _applyDlnaHeaders(request.response);
     request.response.headers.set('Accept-Ranges', 'bytes');
-    request.response.headers.contentType = ContentType('video', 'mp4');
+    request.response.headers.contentType = ContentType.parse(_mediaMime ?? 'video/mp4');
 
     if (rangeHeader != null && rangeHeader.startsWith('bytes=')) {
       final range = rangeHeader.substring(6).split('-');
@@ -188,11 +228,19 @@ class CastProxyServer {
       request.response.headers.contentLength = contentLength;
       request.response.headers.set('Content-Range', 'bytes $start-$end/$totalLength');
 
-      await file.openRead(start, end + 1).pipe(request.response);
+      if (isHead) {
+        await request.response.close();
+      } else {
+        await file.openRead(start, end + 1).pipe(request.response);
+      }
     } else {
       request.response.statusCode = HttpStatus.ok;
       request.response.headers.contentLength = totalLength;
-      await file.openRead().pipe(request.response);
+      if (isHead) {
+        await request.response.close();
+      } else {
+        await file.openRead().pipe(request.response);
+      }
     }
   }
 
@@ -215,6 +263,7 @@ class CastProxyServer {
     final clientResp = await client.send(clientReq);
     request.response.statusCode = clientResp.statusCode;
 
+    _applyDlnaHeaders(request.response);
     clientResp.headers.forEach((key, value) {
       final lower = key.toLowerCase();
       if (lower != 'transfer-encoding' && lower != 'access-control-allow-origin') {
@@ -222,9 +271,15 @@ class CastProxyServer {
       }
     });
 
-    request.response.headers.contentType ??= ContentType('video', 'mp4');
+    request.response.headers.contentType ??= ContentType.parse(_mediaMime ?? 'video/mp4');
+    request.response.headers.set('Accept-Ranges', 'bytes');
 
-    await clientResp.stream.pipe(request.response);
+    if (request.method == 'HEAD') {
+      await request.response.close();
+      client.close();
+    } else {
+      await clientResp.stream.pipe(request.response);
+    }
   }
 
   static Future<void> _serveHlsMaster(HttpRequest request) async {
