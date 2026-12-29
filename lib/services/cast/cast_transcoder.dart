@@ -49,16 +49,17 @@ class CastTranscoder {
       final args = <String>[
         '-hide_banner',
         '-loglevel', 'error',
-        if (headers != null && headers.isNotEmpty)
+        if (headers != null && headers.isNotEmpty) ...[
           '-headers',
           '${headers.entries.map((e) => '${e.key}: ${e.value}').join('\r\n')}\r\n',
+        ],
         '-i', sourceUrl,
         '-map', '0:v:0',
         '-map', '0:a:0?',
         '-c:v', 'libx264',
         '-preset', quality == qualityHigh ? 'veryfast' : 'ultrafast',
         '-crf', quality == qualityHigh ? '20' : '28',
-        if (quality != qualityHigh) '-vf', 'scale=-2:720',
+        if (quality != qualityHigh) ...['-vf', 'scale=-2:720'],
         '-c:a', 'aac',
         '-b:a', '128k',
         '-ac', '2',
@@ -111,7 +112,7 @@ class CastTranscoder {
     isTranscoding = false;
     CastProxyServer.transcodedDone = true;
     try {
-      await _session?.cancel();
+      if (_session != null) await FFmpegKit.cancel();
     } catch (_) {}
     _session = null;
     try {
