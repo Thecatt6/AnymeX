@@ -1,0 +1,284 @@
+name: Compile AnymeX
+
+on:
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: "Platform to build"
+        required: true
+        default: "android-apk"
+        type: choice
+        options:
+          - android-apk
+          - android-debug
+          - linux
+  push:
+    branches:
+      - "main"
+      - "master"
+  pull_request:
+    branches:
+      - "main"
+      - "master"
+
+env:
+  FLUTTER_VERSION: "3.50.4"
+
+jobs:
+  build-android:
+    name: Build Android APK
+    if: github.event_name != 'workflow_dispatch' || github.event.inputs.platform == 'android-apk' || github.event.inputs.platform == 'android-debug'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Create placeholder .env
+        run: |
+          cat > .env << EOF
+          AL_CLIENT_ID=
+          AL_CLIENT_SECRET=
+          SIMKL_CLIENT_ID=
+          SIMKL_CLIENT_SECRET=
+          MAL_CLIENT_ID=
+          MAL_CLIENT_SECRET=
+          CALLBACK_SCHEME=
+          GOOGLE_BOOKS_API_KEY=
+          GIT_CLIENT_ID=
+          GIT_CLIENT_SECRET=
+          GIT_CALLBACK_SCHEME=
+          COMMENTS_BASE_URL=
+          BOT_BASE_URL=
+          BOT_API_SECRET=
+          TMDB_API_KEY=
+          WATCHIUM_SERVER_URL=
+          WATCHIUM_API_TOKEN=
+          EOF
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "17"
+
+      - name: Cache CI keystore (stable signature across runs)
+        uses: actions/cache@v4
+        with:
+          path: ~/ci-keystore
+          key: anymex-ci-keystore-v1
+
+      - name: Setup signing keys
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+        run: |
+          mkdir -p ~/ci-keystore
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "Using release keystore from repository secrets"
+            echo "$KEYSTORE_BASE64" | base64 -d > android/app/anymex.jks
+            SPW="$KEYSTORE_PASSWORD"
+            ALIAS="$KEY_ALIAS"
+          elif [ -f ~/ci-keystore/anymex.jks ]; then
+            echo "Reusing cached CI keystore"
+            cp ~/ci-keystore/anymex.jks android/app/anymex.jks
+            SPW="anymex123"
+            ALIAS="anymex"
+          else
+            echo "Generating new self-signed CI keystore"
+            keytool -genkeypair -v \
+              -keystore android/app/anymex.jks \
+              -alias anymex \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass anymex123 -keypass anymex123 \
+              -dname "CN=AnymeX CI, OU=CI, O=AnymeX, L=CI, C=IT"
+            SPW="anymex123"
+            ALIAS="anymex"
+          fi
+          cat > android/key.properties << EOF
+          storePassword=$SPW
+          keyPassword=$SPW
+          keyAlias=$ALIAS
+          storeFile=anymex.jks
+          EOF
+          if [ -z "$KEYSTORE_BASE64" ] && [ ! -f ~/ci-keystore/anymex.jks ]; then
+            cp android/app/anymex.jks ~/ci-keystore/anymex.jks
+          fi
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+
+      - name: Cache Gradle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-gradle-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties') }}
+          restore-keys: |
+            ${{ runner.os }}-gradle-
+
+      - name: Cache pub dependencies
+        uses: actions/cache@v4
+        with:
+          path: ~/.pub-cache
+          key: ${{ runner.os }}-pub-${{ hashFiles('**/pubspec.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-pub-
+
+      - name: Cache CMake
+        uses: actions/cache@v4
+        with:
+          path: ~/cmake
+          key: cmake-3.18.1-linux-x64
+
+      - name: Cache Rust (cargo)
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Cache Rust build artifacts (cargokit)
+        uses: actions/cache@v4
+        with:
+          path: |
+            android/build/rhttp
+            packages/rhttp/rust/target
+          key: cargokit-android-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            cargokit-android-
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup CMake for native plugins
+        run: |
+          if [ ! -d "$HOME/cmake/cmake-3.18.1-Linux-x86_64" ]; then
+            mkdir -p $HOME/cmake && cd $HOME/cmake
+            wget -q https://github.com/Kitware/CMake/releases/download/v3.18.1/cmake-3.18.1-Linux-x86_64.tar.gz
+            tar -xzf cmake-3.18.1-Linux-x86_64.tar.gz
+          fi
+          cd $GITHUB_WORKSPACE
+          CMAKE_DIR="$HOME/cmake/cmake-3.18.1-Linux-x86_64"
+          echo "cmake.dir=$CMAKE_DIR" >> android/local.properties
+
+      - name: Get dependencies
+        run: flutter pub get
+
+      - name: Build Android APK (Debug)
+        if: github.event_name == 'workflow_dispatch' && github.event.inputs.platform == 'android-debug'
+        run: flutter build apk --debug --no-tree-shake-icons
+
+      - name: Build Android APK (Release - unsigned)
+        if: github.event_name != 'workflow_dispatch' || github.event.inputs.platform == 'android-apk'
+        shell: bash
+        run: |
+          set -o pipefail
+          flutter build apk --release --split-per-abi --no-tree-shake-icons 2>&1 | tee build-android-release.log
+
+      - name: Upload Android build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-build-log
+          path: |
+            build-android-release.log
+            android/app/build/reports/**
+            android/build/reports/**
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Upload APK artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: anymex-android-apk
+          path: build/app/outputs/flutter-apk/*.apk
+          retention-days: 14
+
+  build-linux:
+    name: Build Linux
+    if: github.event_name == 'workflow_dispatch' && github.event.inputs.platform == 'linux'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Create placeholder .env
+        run: |
+          cat > .env << EOF
+          AL_CLIENT_ID=
+          AL_CLIENT_SECRET=
+          SIMKL_CLIENT_ID=
+          SIMKL_CLIENT_SECRET=
+          MAL_CLIENT_ID=
+          MAL_CLIENT_SECRET=
+          CALLBACK_SCHEME=
+          GOOGLE_BOOKS_API_KEY=
+          GIT_CLIENT_ID=
+          GIT_CLIENT_SECRET=
+          GIT_CALLBACK_SCHEME=
+          COMMENTS_BASE_URL=
+          BOT_BASE_URL=
+          BOT_API_SECRET=
+          TMDB_API_KEY=
+          WATCHIUM_SERVER_URL=
+          WATCHIUM_API_TOKEN=
+          EOF
+
+      - name: Setup Linux dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ninja-build cmake clang mpv libgtk-3-dev libblkid-dev liblzma-dev pkg-config libmpv-dev webkit2gtk-4.1
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+
+      - name: Cache pub dependencies
+        uses: actions/cache@v4
+        with:
+          path: ~/.pub-cache
+          key: ${{ runner.os }}-pub-${{ hashFiles('**/pubspec.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-pub-
+
+      - name: Cache Rust (cargo)
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Get dependencies
+        run: flutter pub get
+
+      - name: Build Linux Release
+        run: flutter build linux --release --no-tree-shake-icons
+
+      - name: Upload Linux artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: anymex-linux-x64
+          path: build/linux/x64/release/bundle/
+          retention-days: 14

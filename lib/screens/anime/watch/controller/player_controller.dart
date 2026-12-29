@@ -47,6 +47,7 @@ import 'package:anymex/utils/language.dart';
 import 'package:anymex/utils/color_profiler.dart';
 import 'package:anymex/utils/function.dart';
 import 'package:anymex/utils/sub_parser.dart';
+import 'package:anymex/services/cast/cast_service.dart';
 import 'package:anymex/utils/logger.dart';
 import 'package:anymex/utils/player_core_visual_settings.dart';
 import 'package:anymex/utils/shaders.dart';
@@ -584,6 +585,9 @@ class PlayerController extends GetxController with WidgetsBindingObserver {
   final Rx<int?> videoHeight = Rx<int?>(null);
   final _subscriptions = <StreamSubscription>[];
   final _playerSubscriptions = <StreamSubscription>[];
+  final _castSubscriptions = <StreamSubscription>[];
+
+  bool get _isCasting => CastService.instance.isCastingNow;
   final RxInt playerReloadVersion = 0.obs;
   bool _persistentListenersInitialized = false;
   final RxBool _isReloadingPlayer = false.obs;
@@ -604,6 +608,7 @@ class PlayerController extends GetxController with WidgetsBindingObserver {
       return;
     }
     PlayerController.initializePlayerControlsIfNeeded(settings);
+    _bindCastBridge();
     WidgetsBinding.instance.addObserver(this);
     _initDatabaseVars();
     _initOrientations();
@@ -963,6 +968,7 @@ class PlayerController extends GetxController with WidgetsBindingObserver {
     _detachServerStream(cancel: true);
     PipController.setAutoEnter(enabled: false);
     _accelerometerSub?.cancel();
+    _unbindCastBridge();
     if (Platform.isAndroid) {
       try {
         settingsController.applyDisplayRefreshMode();
@@ -1832,6 +1838,12 @@ class PlayerController extends GetxController with WidgetsBindingObserver {
 
     _playerSubscriptions.add(_basePlayer.playingStream.listen((e) {
       if (_isReloadingPlayer.value) return;
+      if (_isCasting) {
+        // While casting the TV is the only active player: never let the
+        // local player start (e.g. autoplay after opening an episode).
+        if (e) _basePlayer.pause();
+        return;
+      }
       isPlaying.value = e;
       PipController.updatePlaybackState(e);
       _updateMediaSessionState(e);
@@ -2927,17 +2939,31 @@ class PlayerController extends GetxController with WidgetsBindingObserver {
     });
   }
 
-  void _seekTo(Duration pos) async => await _basePlayer.seek(pos);
+  void _seekTo(Duration pos) async {
+    if (_isCasting) {
+      await CastService.instance.seek(pos);
+      return;
+    }
+    await _basePlayer.seek(pos);
+  }
 
   void play() {
     _pausedByPane = false;
-    _basePlayer.play();
+    if (_isCasting) {
+      unawaited(CastService.instance.play());
+    } else {
+      _basePlayer.play();
+    }
     onUserInteraction();
   }
 
   void pause() {
     _pausedByPane = false;
-    _basePlayer.pause();
+    if (_isCasting) {
+      unawaited(CastService.instance.pause());
+    } else {
+      _basePlayer.pause();
+    }
     onUserInteraction();
   }
 
@@ -3001,6 +3027,14 @@ class PlayerController extends GetxController with WidgetsBindingObserver {
   }
 
   void togglePlayPause() {
+    if (_isCasting) {
+      if (isPlaying.value) {
+        pause();
+      } else {
+        play();
+      }
+      return;
+    }
     _basePlayer.playOrPause();
     onUserInteraction();
   }
@@ -3627,6 +3661,99 @@ class PlayerController extends GetxController with WidgetsBindingObserver {
     canGoBackward.value = hasPreviousEpisode;
   }
 
+  // ---- Cast bridge: keeps the TV and this player in sync ----
+
+  void _bindCastBridge() {
+    final cast = CastService.instance;
+    cast.onCastStarted = _onCastStarted;
+    cast.onCastFinished = _onCastFinished;
+    cast.onCastStopped = _onCastStopped;
+    _castSubscriptions.add(cast.castPosition.stream.listen((p) {
+      if (_isCasting) currentPosition.value = p;
+    }));
+    _castSubscriptions.add(cast.castDuration.stream.listen((d) {
+      if (_isCasting && d > Duration.zero) episodeDuration.value = d;
+    }));
+    _castSubscriptions.add(cast.isPlaying.stream.listen((p) {
+      if (_isCasting) isPlaying.value = p;
+    }));
+  }
+
+  void _unbindCastBridge() {
+    final cast = CastService.instance;
+    cast.onCastStarted = null;
+    cast.onCastFinished = null;
+    cast.onCastStopped = null;
+    for (final s in _castSubscriptions) {
+      s.cancel();
+    }
+    _castSubscriptions.clear();
+  }
+
+  void _onCastStarted() {
+    _basePlayer.pause();
+    isPlaying.value = CastService.instance.isPlaying.value;
+    Logger.i('player: handed playback over to cast', 'CAST');
+  }
+
+  Future<void> _onCastFinished() async {
+    if (isClosed) return;
+    if (hasNextEpisode) {
+      changeEpisode(nextEpisode!);
+    } else {
+      await CastService.instance.stopCasting();
+    }
+  }
+
+  Future<void> _onCastStopped(Duration position) async {
+    if (isClosed) return;
+    currentPosition.value = position;
+    isPlaying.value = false;
+    try {
+      await _basePlayer.seek(position);
+    } catch (_) {}
+    Logger.i('player: cast stopped, resumed locally at ${position.inSeconds}s', 'CAST');
+  }
+
+  /// Sends the currently selected episode to the connected device.
+  Future<void> _recastCurrentEpisode() async {
+    if (isClosed || !_isCasting) return;
+    final cast = CastService.instance;
+    final device = cast.connectedDevice.value;
+    final url = selectedVideo.value?.url ?? offlineVideoPath;
+    if (device == null || url == null || url.isEmpty) return;
+
+    String? subUrl;
+    String? subLabel;
+    final subs = selectedVideo.value?.subtitles;
+    if (subs != null && subs.isNotEmpty) {
+      final matches =
+          subs.where((s) => (s.label ?? '').toLowerCase().contains('eng'));
+      final eng = matches.isNotEmpty ? matches.first : subs.first;
+      subUrl = eng.file;
+      subLabel = eng.label ?? 'English';
+    } else if (localSubtitles.isNotEmpty) {
+      subUrl = localSubtitles.first.file;
+      subLabel = localSubtitles.first.label ?? 'Subtitles';
+    }
+
+    final title = anilistData.title.isNotEmpty
+        ? anilistData.title
+        : (currentEpisode.value.title ?? 'AnymeX');
+    Logger.i('player: recasting new episode to ${device.name}', 'CAST');
+    await cast.castMedia(
+      videoUrl: url,
+      headers: selectedVideo.value?.headers,
+      subtitleUrl: subUrl,
+      subtitleLabel: subLabel,
+      title: title,
+      startPosition: Duration.zero,
+      device: device,
+      transcode: cast.lastTranscode,
+      transcodeQuality: cast.lastTranscodeQuality,
+    );
+  }
+
   void changeEpisode(Episode episode) {
     _trackLocally();
     if (!isOffline.value) {
@@ -3637,7 +3764,11 @@ class PlayerController extends GetxController with WidgetsBindingObserver {
     _pausedByPane = false;
     closePanes();
     resetListeners();
-    fetchEpisode(episode);
+    final loading = fetchEpisode(episode);
+    if (_isCasting) {
+      // Keep casting: send the newly selected episode to the TV.
+      unawaited(loading.then((_) => _recastCurrentEpisode()));
+    }
     _updateMediaSessionMetadata();
     onUserInteraction();
   }
