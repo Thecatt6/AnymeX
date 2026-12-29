@@ -7,6 +7,7 @@ import 'package:anymex/widgets/common/anymex_slider_m3.dart';
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import '../cast_service.dart';
+import '../cast_transcoder.dart';
 import 'package:anymex/l10n/l10n_extension.dart';
 
 class CastDeviceDialog {
@@ -27,11 +28,105 @@ class CastDevicePane extends StatefulWidget {
 class _CastDevicePaneState extends State<CastDevicePane> {
   final castService = CastService.instance;
   final RxString _connectingDeviceId = ''.obs;
+  final RxBool _transcode = false.obs;
+  final RxString _transcodeQuality = CastTranscoder.qualityFast.obs;
+  final TextEditingController _ipController = TextEditingController();
 
   @override
   void initState() {
     super.initState();
     castService.startDiscovery();
+  }
+
+  @override
+  void dispose() {
+    _ipController.dispose();
+    super.dispose();
+  }
+
+  Widget _buildTranscodeOptions(ThemeData theme) {
+    return Container(
+      margin: const EdgeInsets.only(bottom: 16),
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(
+          color: theme.colorScheme.outlineVariant.withValues(alpha: 0.2),
+        ),
+      ),
+      child: Obx(() => Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                title: const AnymeXText(
+                  'Transcodifica (H.264/AAC)',
+                  size: 14,
+                  variant: TextVariant.bold,
+                ),
+                subtitle: const AnymeXText(
+                  'Per TV che rifiutano il formato (es. Titan OS "formato non compatibile"). Richiede più CPU.',
+                  size: 11,
+                ),
+                value: _transcode.value,
+                onChanged: (v) => _transcode.value = v,
+              ),
+              if (_transcode.value)
+                Wrap(
+                  spacing: 8,
+                  children: [
+                    ChoiceChip(
+                      label: const Text('720p veloce'),
+                      selected: _transcodeQuality.value == CastTranscoder.qualityFast,
+                      onSelected: (_) =>
+                          _transcodeQuality.value = CastTranscoder.qualityFast,
+                    ),
+                    ChoiceChip(
+                      label: const Text('Originale'),
+                      selected: _transcodeQuality.value == CastTranscoder.qualityHigh,
+                      onSelected: (_) =>
+                          _transcodeQuality.value = CastTranscoder.qualityHigh,
+                    ),
+                  ],
+                ),
+            ],
+          )),
+    );
+  }
+
+  Widget _buildManualIpRow(ThemeData theme) {
+    return Container(
+      margin: const EdgeInsets.only(top: 12),
+      child: Row(
+        children: [
+          Expanded(
+            child: TextField(
+              controller: _ipController,
+              keyboardType: TextInputType.numberWithOptions(decimal: true),
+              decoration: const InputDecoration(
+                labelText: 'IP della TV (es. 192.168.1.50)',
+                isDense: true,
+                border: OutlineInputBorder(),
+              ),
+              onSubmitted: (_) => _addManualIp(),
+            ),
+          ),
+          const SizedBox(width: 8),
+          IconButton(
+            tooltip: 'Aggiungi TV',
+            onPressed: _addManualIp,
+            icon: const Icon(Icons.add_circle_outline_rounded),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _addManualIp() async {
+    final ip = _ipController.text.trim();
+    if (ip.isEmpty) return;
+    await castService.addManualDevice(ip);
+    _ipController.clear();
   }
 
   void _closePane() {
@@ -308,6 +403,8 @@ class _CastDevicePaneState extends State<CastDevicePane> {
         title: title,
         startPosition: startPos,
         device: device,
+        transcode: _transcode.value,
+        transcodeQuality: _transcodeQuality.value,
       );
       if (success) {
         widget.controller.pause();
@@ -376,7 +473,9 @@ class _CastDevicePaneState extends State<CastDevicePane> {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   _buildActiveCastingCard(context.theme),
+                  _buildTranscodeOptions(context.theme),
                   _buildDeviceList(context.theme),
+                  _buildManualIpRow(context.theme),
                 ],
               ),
             ),

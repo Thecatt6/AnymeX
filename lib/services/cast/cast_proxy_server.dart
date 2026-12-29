@@ -54,6 +54,7 @@ class CastProxyServer {
 
   static String? get currentProxyUrl => _currentProxyUrl;
   static String? get currentSubtitleUrl => _currentSubtitleUrl;
+  static String get baseUrl => 'http://$_serverHost:$_serverPort';
 
   static bool _isHlsUrl(String url) {
     final clean = url.split('?').first.toLowerCase();
@@ -150,6 +151,8 @@ class CastProxyServer {
     try {
       if (path == '/video' || path == '/video.mp4') {
         await _serveVideo(request);
+      } else if (path == '/transcoded.mp4') {
+        await _serveTranscodedFile(request);
       } else if (path == '/hls/master.m3u8') {
         await _serveHlsMaster(request);
       } else if (path == '/hls/variant.m3u8') {
@@ -187,6 +190,95 @@ class CastProxyServer {
     }
 
     await _proxyRemoteStream(request, originalUrl);
+  }
+
+  /// Serves the file being written by [CastTranscoder] while it grows.
+  /// Without a Range header the file is streamed progressively (chunked)
+  /// until the transcoder finishes; with a Range header the requested
+  /// byte range is served from whatever is currently available.
+  static Future<void> _serveTranscodedFile(HttpRequest request) async {
+    final path = transcodedFilePath;
+    if (path == null) {
+      request.response.statusCode = HttpStatus.notFound;
+      await request.response.close();
+      return;
+    }
+    final file = File(path);
+    if (!await file.exists()) {
+      request.response.statusCode = HttpStatus.notFound;
+      await request.response.close();
+      return;
+    }
+
+    _applyDlnaHeaders(request.response);
+    request.response.headers.set('Accept-Ranges', 'bytes');
+    request.response.headers.contentType = ContentType.parse('video/mp4');
+
+    final rangeHeader = request.headers.value('range');
+    final isHead = request.method == 'HEAD';
+
+    if (rangeHeader != null && rangeHeader.startsWith('bytes=')) {
+      final totalLength = await file.length();
+      final range = rangeHeader.substring(6).split('-');
+      final start = int.tryParse(range[0]) ?? 0;
+      if (start >= totalLength) {
+        // Bytes not written yet: ask the client to retry later.
+        request.response.statusCode = HttpStatus.requestedRangeNotSatisfiable;
+        request.response.headers.set('Content-Range', 'bytes */$totalLength');
+        await request.response.close();
+        return;
+      }
+      final int requestedEnd = (range.length > 1 && range[1].isNotEmpty)
+          ? (int.tryParse(range[1]) ?? (totalLength - 1))
+          : totalLength - 1;
+      final int end = requestedEnd.clamp(start, totalLength - 1).toInt();
+      final contentLength = end - start + 1;
+      request.response.statusCode = HttpStatus.partialContent;
+      request.response.headers.contentLength = contentLength;
+      request.response.headers.set('Content-Range', 'bytes $start-$end/$totalLength');
+      if (isHead) {
+        await request.response.close();
+      } else {
+        await file.openRead(start, end + 1).pipe(request.response);
+      }
+      return;
+    }
+
+    // No Range: stream progressively while ffmpeg writes (chunked encoding).
+    request.response.statusCode = HttpStatus.ok;
+    if (isHead) {
+      await request.response.close();
+      return;
+    }
+
+    var sent = 0;
+    RandomAccessFile? raf;
+    try {
+      raf = await file.open(mode: FileMode.read);
+      while (true) {
+        final size = await file.length();
+        if (size > sent) {
+          await raf.setPosition(sent);
+          final chunk = await raf.read(size - sent);
+          if (chunk.isNotEmpty) {
+            request.response.add(chunk);
+            await request.response.flush();
+            sent += chunk.length;
+          }
+        }
+        if (transcodedDone && sent >= size) break;
+        await Future.delayed(const Duration(milliseconds: 200));
+      }
+    } catch (_) {
+      // File deleted (transcoding stopped) or connection closed: just end.
+    } finally {
+      try {
+        await raf?.close();
+      } catch (_) {}
+    }
+    try {
+      await request.response.close();
+    } catch (_) {}
   }
 
   static Future<void> _serveLocalFile(HttpRequest request, String filePath) async {
@@ -550,6 +642,8 @@ class CastProxyServer {
       _originalSubtitleUrl = null;
       _videoHeaders = null;
       _subtitleLabel = null;
+      transcodedFilePath = null;
+      transcodedDone = true;
     }
   }
 }

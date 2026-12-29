@@ -10,6 +10,7 @@ import 'package:xml/xml.dart';
 import 'package:anymex/widgets/anymex_widgets/anymex_toast.dart';
 import 'cast_proxy_server.dart';
 import 'cast_v2_client.dart';
+import 'cast_transcoder.dart';
 
 enum CastProtocol { chromecast, dlna, roku }
 
@@ -61,18 +62,79 @@ class CastService extends GetxController {
   RawDatagramSocket? _ssdpSocket;
   RawDatagramSocket? _mdnsSocket;
   Timer? _positionPollTimer;
+  Timer? _discoveryTimer;
+  Timer? _discoveryStopTimer;
+  bool _discoveryActive = false;
 
+  /// Starts (or restarts) device discovery. The first scan runs immediately,
+  /// then retries every few seconds for a while because some renderers (e.g.
+  /// the Philips Titan OS "Casting" Chromecast receiver) only start answering
+  /// mDNS/SSDP once their casting app is open on the TV.
   Future<void> startDiscovery() async {
+    _stopDiscoveryTimers();
     discoveredDevices.clear();
     isSearching.value = true;
+    _discoveryActive = true;
 
+    await _runDiscoveryPass();
+
+    _discoveryTimer = Timer.periodic(const Duration(seconds: 5), (_) {
+      if (!_discoveryActive) return;
+      _runDiscoveryPass();
+    });
+    // Keep scanning in the background for ~30s, then stop the periodic
+    // retries but leave whatever was already found.
+    _discoveryStopTimer = Timer(const Duration(seconds: 30), _stopDiscoveryTimers);
+    isSearching.value = false;
+  }
+
+  Future<void> _runDiscoveryPass() async {
     await Future.wait([
       _startDlnaDiscovery(),
       _startChromecastDiscovery(),
       _startRokuAndSsdpDiscovery(),
     ]);
+  }
 
-    isSearching.value = false;
+  void _stopDiscoveryTimers() {
+    _discoveryActive = false;
+    _discoveryTimer?.cancel();
+    _discoveryTimer = null;
+    _discoveryStopTimer?.cancel();
+    _discoveryStopTimer = null;
+    if (isSearching.value) isSearching.value = false;
+  }
+
+  /// Adds a TV by its IP address. Tries common DLNA device-description ports
+  /// first; if none respond, registers it as a Chromecast receiver (port 8009,
+  /// the protocol the Titan OS "Casting" app exposes) so the user can still
+  /// push content to a TV that mDNS/SSDP did not surface.
+  Future<void> addManualDevice(String rawIp) async {
+    final ip = rawIp.trim();
+    if (ip.isEmpty) return;
+
+    const dlnaPorts = [8200, 49152, 8080, 1900];
+    for (final port in dlnaPorts) {
+      try {
+        final url = 'http://$ip:$port/description.xml';
+        final resp = await http
+            .get(Uri.parse(url))
+            .timeout(const Duration(seconds: 1));
+        if (resp.statusCode == 200 && resp.body.contains('root')) {
+          await _resolveUpnpDevice(url, ip);
+          return;
+        }
+      } catch (_) {}
+    }
+
+    final device = CastDevice(
+      id: 'manual-cc-$ip-8009',
+      name: 'TV ($ip)',
+      host: ip,
+      port: 8009,
+      protocol: CastProtocol.chromecast,
+    );
+    _addDiscoveredDevice(device);
   }
 
   Future<void> _startDlnaDiscovery() async {
@@ -288,8 +350,12 @@ class CastService extends GetxController {
     String? title,
     Duration? startPosition,
     required CastDevice device,
+    bool transcode = false,
+    String transcodeQuality = CastTranscoder.qualityFast,
   }) async {
     try {
+      // The proxy is always started: it either proxies the original stream
+      // or (in transcode mode) serves the file ffmpeg is writing.
       final proxyUrl = await CastProxyServer.startProxy(
         originalUrl: videoUrl,
         headers: headers,
@@ -297,11 +363,32 @@ class CastService extends GetxController {
         subtitleLabel: subtitleLabel,
       );
 
-      final mediaUrl = proxyUrl ?? videoUrl;
-      final subUrl = CastProxyServer.currentSubtitleUrl ?? subtitleUrl;
-      final isHls = videoUrl.contains('.m3u8');
+      String mediaUrl = proxyUrl ?? videoUrl;
+      String? subUrl = CastProxyServer.currentSubtitleUrl ?? subtitleUrl;
+      String mediaMime = CastProxyServer.guessVideoMime(videoUrl);
+      final bool isHls = !transcode && videoUrl.contains('.m3u8');
       final mediaTitle = title ?? 'AnymeX Video';
-      final mediaMime = CastProxyServer.guessVideoMime(videoUrl);
+
+      if (transcode) {
+        // Re-encode on the fly to a TV-friendly H.264/AAC fragmented MP4.
+        // This is what makes strict renderers (e.g. Philips Titan OS TVs)
+        // accept HLS, HEVC, WebM or unusual audio codecs.
+        final outPath = await CastTranscoder.startTranscode(
+          sourceUrl: videoUrl,
+          headers: headers,
+          quality: transcodeQuality,
+        );
+        if (outPath == null) {
+          castError.value =
+              'Impossibile avviare la transcodifica. Riprova senza transcodifica.';
+          AnymeXToast.show(message: castError.value!, duration: const Duration(seconds: 4));
+          castError.value = null;
+          return false;
+        }
+        mediaUrl = '${CastProxyServer.baseUrl}/transcoded.mp4';
+        mediaMime = 'video/mp4';
+        subUrl = null;
+      }
 
       if (device.protocol == CastProtocol.chromecast) {
         await _castChromecast(
@@ -774,6 +861,7 @@ class CastService extends GetxController {
     _cleanupDlnaTracking();
     await _cleanupChromecast();
     _positionPollTimer?.cancel();
+    await CastTranscoder.stopTranscode();
     await CastProxyServer.stopProxy();
 
     connectedDevice.value = null;
@@ -796,6 +884,7 @@ class CastService extends GetxController {
 
   @override
   void onClose() {
+    _stopDiscoveryTimers();
     _cleanupDlnaTracking();
     _dlnaSubscription?.cancel();
     _dlnaManager?.stop();
