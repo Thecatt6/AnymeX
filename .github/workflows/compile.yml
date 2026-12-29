@@ -181,7 +181,22 @@ jobs:
 
       - name: Build Android APK (Release - unsigned)
         if: github.event_name != 'workflow_dispatch' || github.event.inputs.platform == 'android-apk'
-        run: flutter build apk --release --split-per-abi --no-tree-shake-icons
+        shell: bash
+        run: |
+          set -o pipefail
+          flutter build apk --release --split-per-abi --no-tree-shake-icons 2>&1 | tee build-android-release.log
+
+      - name: Upload Android build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-build-log
+          path: |
+            build-android-release.log
+            android/app/build/reports/**
+            android/build/reports/**
+          if-no-files-found: ignore
+          retention-days: 7
 
       - name: Upload APK artifacts
         uses: actions/upload-artifact@v4
