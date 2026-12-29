@@ -14,6 +14,14 @@ class CastProxyServer {
   static String _serverHost = '127.0.0.1';
   static String? _mediaMime;
 
+  /// Path of the file currently being written by CastTranscoder.
+  /// Served at `/transcoded.mp4` while it grows.
+  static String? transcodedFilePath;
+
+  /// True once the transcoder finished (or was stopped), so the growing-file
+  /// streamer knows it can close the response.
+  static bool transcodedDone = true;
+
   static Future<String?> startProxy({
     required String originalUrl,
     Map<String, String>? headers,

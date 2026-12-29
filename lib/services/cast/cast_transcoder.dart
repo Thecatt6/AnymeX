@@ -14,7 +14,7 @@ import 'cast_proxy_server.dart';
 /// renderers (e.g. Philips Titan OS TVs) when the source is HLS, HEVC,
 /// WebM or uses an audio codec the TV cannot decode.
 class CastTranscoder {
-  static FFmpegSession? _session;
+  static bool _sessionActive = false;
   static File? _outputFile;
   static bool isTranscoding = false;
 
@@ -76,8 +76,9 @@ class CastTranscoder {
       CastProxyServer.transcodedDone = false;
 
       // Run ffmpeg in the background and only update completion state.
-      _session = await FFmpegKit.executeWithArgumentsAsync(args,
-          (FFmpegSession session) async {
+      _sessionActive = true;
+      await FFmpegKit.executeWithArgumentsAsync(args, (session) async {
+        _sessionActive = false;
         isTranscoding = false;
         CastProxyServer.transcodedDone = true;
         try {
@@ -112,9 +113,9 @@ class CastTranscoder {
     isTranscoding = false;
     CastProxyServer.transcodedDone = true;
     try {
-      if (_session != null) await FFmpegKit.cancel();
+      if (_sessionActive) await FFmpegKit.cancel();
     } catch (_) {}
-    _session = null;
+    _sessionActive = false;
     try {
       final file = _outputFile;
       if (file != null && await file.exists()) {
